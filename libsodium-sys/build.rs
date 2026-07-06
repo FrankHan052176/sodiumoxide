@@ -1,4 +1,3 @@
-#[cfg(not(windows))]
 extern crate cc;
 
 #[cfg(target_env = "msvc")]
@@ -134,16 +133,14 @@ You can try fixing this by installing pkg-config:
     }
 }
 
-#[cfg(windows)]
-fn make_libsodium(_: &str, _: &Path, _: &Path) -> PathBuf {
-    // We don't build anything on windows, we simply linked to precompiled
-    // libs.
-    get_lib_dir()
-}
-
-#[cfg(not(windows))]
 fn make_libsodium(target: &str, source_dir: &Path, install_dir: &Path) -> PathBuf {
-    use std::{fs, process::Command, str};
+    use std::{process::Command, str};
+
+    // Native Windows targets keep using the bundled precompiled libraries.
+    #[cfg(windows)]
+    if target.contains("windows") {
+        return get_lib_dir();
+    }
 
     // Decide on CC, CFLAGS and the --host configure argument
     let build_compiler = cc::Build::new().get_compiler();
@@ -219,6 +216,9 @@ fn make_libsodium(target: &str, source_dir: &Path, install_dir: &Path) -> PathBu
     } else if target.contains("i686") {
         compiler += " -m32 -maes";
         cflags += " -march=i686";
+    } else if target.ends_with("-linux-ohos") {
+        host_arg = format!("--host={}", target.replace("-linux-ohos", "-linux-gnu"));
+        cross_compiling = true;
     }
 
     let help = if cross_compiling {
@@ -231,14 +231,32 @@ fn make_libsodium(target: &str, source_dir: &Path, install_dir: &Path) -> PathBu
     };
 
     // Run `./configure`
-    let prefix_arg = format!("--prefix={}", install_dir.to_str().unwrap());
-    let libdir_arg = format!("--libdir={}/lib", install_dir.to_str().unwrap());
-    let mut configure_cmd = Command::new(fs::canonicalize(source_dir.join("configure")).expect("Failed to find configure script! Did you clone the submodule at `libsodium-sys/libsodium`?"));
+    let prefix_arg = format!("--prefix={}", shell_path(install_dir));
+    let libdir_arg = format!("--libdir={}/lib", shell_path(install_dir));
+    let tool_path_prefixes = host_tool_path_prefixes();
+    let mut configure_cmd = configure_command(source_dir);
+    prepend_path(&mut configure_cmd, &tool_path_prefixes);
     if !compiler.is_empty() {
         configure_cmd.env("CC", &compiler);
     }
     if !cflags.is_empty() {
         configure_cmd.env("CFLAGS", &cflags);
+    }
+    if target.ends_with("-linux-ohos") {
+        if let Some(ar) = target_env_tool("AR", target) {
+            configure_cmd.env("AR", ar);
+        }
+        if let Some(ld) = target_env_tool("LD", target) {
+            configure_cmd.env("LD", ld);
+        }
+        if let Some(ranlib) = target_env_tool("RANLIB", target) {
+            configure_cmd.env("RANLIB", ranlib);
+        }
+        if let Some(make) = make_env_value() {
+            configure_cmd.env("MAKE", make);
+        }
+        configure_cmd.arg("--disable-dependency-tracking");
+        configure_cmd.arg("--disable-asm");
     }
     if env::var("SODIUM_DISABLE_PIE").is_ok() {
         configure_cmd.arg("--disable-pie");
@@ -261,9 +279,25 @@ fn make_libsodium(target: &str, source_dir: &Path, install_dir: &Path) -> PathBu
     }
 
     // Run `make check`, or `make all` if we're cross-compiling
-    let j_arg = format!("-j{}", env::var("NUM_JOBS").unwrap());
+    let jobs = env::var("NUM_JOBS").unwrap();
+    let j_arg = format!("-j{}", jobs);
     let make_arg = if cross_compiling { "all" } else { "check" };
-    let mut make_cmd = Command::new("make");
+    let mut make_cmd = make_command();
+    prepend_path(&mut make_cmd, &tool_path_prefixes);
+    if target.ends_with("-linux-ohos") {
+        if let Some(ar) = target_env_tool("AR", target) {
+            make_cmd.env("AR", ar);
+        }
+        if let Some(ld) = target_env_tool("LD", target) {
+            make_cmd.env("LD", ld);
+        }
+        if let Some(ranlib) = target_env_tool("RANLIB", target) {
+            make_cmd.env("RANLIB", ranlib);
+        }
+        if let Some(make) = make_env_value() {
+            make_cmd.env("MAKE", make);
+        }
+    }
     let make_status = make_cmd
         .current_dir(&source_dir)
         .env("V", "1")
@@ -277,8 +311,13 @@ fn make_libsodium(target: &str, source_dir: &Path, install_dir: &Path) -> PathBu
         panic!("\nFailed to build libsodium using {:?}\n{}", make_cmd, help);
     }
 
+    if target.ends_with("-linux-ohos") {
+        return source_dir.join("src").join("libsodium").join(".libs");
+    }
+
     // Run `make install`
-    let mut install_cmd = Command::new("make");
+    let mut install_cmd = make_command();
+    prepend_path(&mut install_cmd, &tool_path_prefixes);
     let install_status = install_cmd
         .current_dir(&source_dir)
         .arg("install")
@@ -291,6 +330,164 @@ fn make_libsodium(target: &str, source_dir: &Path, install_dir: &Path) -> PathBu
     }
 
     install_dir.join("lib")
+}
+
+fn shell_path(path: &Path) -> String {
+    path.to_str().unwrap().replace('\\', "/")
+}
+
+fn configure_command(source_dir: &Path) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let sh = find_program("sh.exe", &windows_shell_search_paths()).unwrap_or_else(|| {
+            panic!(
+                "Failed to find sh.exe. Install Git for Windows or MSYS2 and put usr/bin in PATH"
+            )
+        });
+        let mut command = std::process::Command::new(sh);
+        command.current_dir(source_dir).arg("./configure");
+        command
+    }
+
+    #[cfg(not(windows))]
+    {
+        let configure = std::fs::canonicalize(source_dir.join("configure")).expect(
+            "Failed to find configure script! Did you clone the submodule at `libsodium-sys/libsodium`?",
+        );
+        std::process::Command::new(configure)
+    }
+}
+
+fn make_command() -> std::process::Command {
+    if let Some(make) = env::var_os("MAKE") {
+        return std::process::Command::new(make);
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(make) = find_program("make.exe", &[]) {
+            return std::process::Command::new(make);
+        }
+        if let Some(make) = find_program("mingw32-make.exe", &[]) {
+            return std::process::Command::new(make);
+        }
+        std::process::Command::new("mingw32-make")
+    }
+
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("make")
+    }
+}
+
+fn make_env_value() -> Option<String> {
+    if let Some(make) = env::var_os("MAKE") {
+        return Some(normalize_tool_path(make.to_string_lossy().into_owned()));
+    }
+
+    #[cfg(windows)]
+    {
+        find_program("mingw32-make.exe", &[])
+            .or_else(|| find_program("make.exe", &[]))
+            .map(|path| shell_path(&path))
+    }
+
+    #[cfg(not(windows))]
+    {
+        Some("make".to_string())
+    }
+}
+
+fn target_env_tool(prefix: &str, target: &str) -> Option<String> {
+    let normalized = target.replace('-', "_");
+    if let Ok(value) = env::var(format!("{}_{}", prefix, normalized)) {
+        return Some(normalize_tool_path(value));
+    }
+
+    if prefix == "RANLIB" {
+        if let Some(ar) = target_env_tool("AR", target) {
+            let ranlib_name = if cfg!(windows) {
+                "llvm-ranlib.exe"
+            } else {
+                "llvm-ranlib"
+            };
+            let ranlib = PathBuf::from(ar).with_file_name(ranlib_name);
+            if ranlib.is_file() {
+                return Some(shell_path(&ranlib));
+            }
+        }
+    }
+
+    None
+}
+
+fn normalize_tool_path(path: String) -> String {
+    path.replace('\\', "/")
+}
+
+fn prepend_path(command: &mut std::process::Command, prefixes: &[PathBuf]) {
+    if prefixes.is_empty() {
+        return;
+    }
+
+    let mut paths = prefixes.to_vec();
+    if let Some(path) = env::var_os("PATH") {
+        paths.extend(env::split_paths(&path));
+    }
+    let path = env::join_paths(paths).expect("Failed to join PATH entries");
+    command.env("PATH", path);
+}
+
+fn host_tool_path_prefixes() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_shell_search_paths()
+            .into_iter()
+            .filter(|path| path.is_dir())
+            .collect()
+    }
+
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn find_program(name: &str, extra_paths: &[PathBuf]) -> Option<PathBuf> {
+    for dir in extra_paths {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    env::var_os("PATH").and_then(|path| {
+        env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+#[cfg(windows)]
+fn windows_shell_search_paths() -> Vec<PathBuf> {
+    let mut paths = vec![
+        // Prefer short/no-space paths because libtool stores the shell path.
+        PathBuf::from(r"C:\PROGRA~1\Git\usr\bin"),
+        PathBuf::from(r"C:\PROGRA~1\Git\bin"),
+        PathBuf::from(r"C:\msys64\usr\bin"),
+    ];
+
+    if let Some(path) = env::var_os("PATH") {
+        paths.extend(
+            env::split_paths(&path)
+                .filter(|path| path.join("sh.exe").is_file())
+                .filter(|path| !path.to_string_lossy().contains(' ')),
+        );
+    }
+
+    paths.push(PathBuf::from(r"C:\Program Files\Git\usr\bin"));
+    paths.push(PathBuf::from(r"C:\Program Files\Git\bin"));
+    paths
 }
 
 #[cfg(any(windows, target_env = "msvc"))]
